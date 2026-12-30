@@ -111,16 +111,13 @@ function loadPortfolio(): EquityPortfolioState {
     if (!Number.isFinite(cash) || !Array.isArray(parsed.holdings)) {
       return DEFAULT_PORTFOLIO;
     }
-    return {
-      availableCash: cash,
-      holdings: parsed.holdings,
-    };
+    return { availableCash: cash, holdings: parsed.holdings };
   } catch {
     return DEFAULT_PORTFOLIO;
   }
 }
 
-function savePortfolio(state: EquityPortfolioState) {
+function savePortfolio(state: EquityPortfolioState): void {
   if (typeof window === "undefined") return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -132,18 +129,13 @@ function savePortfolio(state: EquityPortfolioState) {
 export function EquityInvestmentsComponent() {
   const navigate = useNavigate();
 
-  // Deterministic empty initial state prevents TanStack Start hydration mismatch
   const [portfolio, setPortfolio] = useState<EquityPortfolioState>({
     availableCash: 2500000,
     holdings: [],
   });
   const [catalogStatus, setCatalogStatus] = useState<"loading" | "ready" | "error">("loading");
   const [catalogError, setCatalogError] = useState<string>("");
-  const [catalogCounts, setCatalogCounts] = useState<{
-    total: number;
-    nse: number;
-    bse: number;
-  } | null>(null);
+  const [catalogCounts, setCatalogCounts] = useState<{ total: number; nse: number; bse: number } | null>(null);
   const [reloadTick, setReloadTick] = useState<number>(0);
 
   const [quoteStatus, setQuoteStatus] = useState<"idle" | "loading" | "live" | "unavailable">("idle");
@@ -163,10 +155,7 @@ export function EquityInvestmentsComponent() {
   const [orderSide, setOrderSide] = useState<"BUY" | "SELL">("BUY");
   const [sharesQtyInput, setSharesQtyInput] = useState<string>("10");
   const [tradingRowId, setTradingRowId] = useState<string | null>(null);
-  const [notification, setNotification] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [notification, setNotification] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const notificationTimerRef = useRef<number | undefined>(undefined);
 
   const showNotification = useCallback((type: "success" | "error", text: string) => {
@@ -188,12 +177,10 @@ export function EquityInvestmentsComponent() {
     };
   }, []);
 
-  // Load saved portfolio safely on client mount
   useEffect(() => {
     setPortfolio(loadPortfolio());
   }, []);
 
-  // Initial small server query: retrieves total NSE/BSE counts + picks a valid default stock
   useEffect(() => {
     const controller = new AbortController();
     setCatalogStatus("loading");
@@ -216,29 +203,22 @@ export function EquityInvestmentsComponent() {
         const bse = typeof data.bseCount === "number" ? data.bseCount : 0;
         setCatalogCounts({ total, nse, bse });
 
-        const exactReliance = list.find(
-          (stock) => stock.symbol === "RELIANCE" && stock.exchange === "NSE",
-        );
+        const exactReliance = list.find((s) => s.symbol === "RELIANCE" && s.exchange === "NSE");
         const initial = exactReliance ?? list[0];
         if (initial) {
-          setSelectedStock((prev) =>
-            prev.id ? prev : { ...initial, price: 0, dayChangePct: 0 },
-          );
+          setSelectedStock((prev) => (prev.id ? prev : { ...initial, price: 0, dayChangePct: 0 }));
         }
         setCatalogStatus("ready");
       })
       .catch((error: unknown) => {
         if (error instanceof Error && error.name === "AbortError") return;
         setCatalogStatus("error");
-        setCatalogError(
-          error instanceof Error ? error.message : "Stock catalog is temporarily unavailable.",
-        );
+        setCatalogError(error instanceof Error ? error.message : "Stock catalog is temporarily unavailable.");
       });
 
     return () => controller.abort();
   }, [reloadTick]);
 
-  // Debounced server-side search across the entire NSE & BSE master catalog
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
@@ -260,9 +240,7 @@ export function EquityInvestmentsComponent() {
         limit: String(SEARCH_LIMIT),
       });
 
-      fetch(`/api/public/equity-stocks?${params.toString()}`, {
-        signal: controller.signal,
-      })
+      fetch(`/api/public/equity-stocks?${params.toString()}`, { signal: controller.signal })
         .then(async (response) => {
           const data = (await response.json()) as CatalogResponse;
           if (!response.ok || data.status !== "OK") {
@@ -290,9 +268,7 @@ export function EquityInvestmentsComponent() {
         .catch((error: unknown) => {
           if (error instanceof Error && error.name === "AbortError") return;
           setSearchResults([]);
-          setSearchError(
-            error instanceof Error ? error.message : "Unable to search stocks right now.",
-          );
+          setSearchError(error instanceof Error ? error.message : "Unable to search stocks right now.");
           setSearchLoading(false);
         });
     }, 250);
@@ -303,14 +279,13 @@ export function EquityInvestmentsComponent() {
     };
   }, [searchQuery, exchangeFilter]);
 
-  // Live quote polling strictly for the currently selected stock
   const activeStockId = selectedStock.id;
   const activeExchange = selectedStock.exchange;
   const activeToken = selectedStock.token;
   const activeSymbol = selectedStock.symbol;
 
   useEffect(() => {
-    if (!activeIdOrEmpty(activeStockId, activeToken)) return;
+    if (!activeStockId || !activeToken) return;
 
     let isCurrent = true;
     const controller = new AbortController();
@@ -319,10 +294,7 @@ export function EquityInvestmentsComponent() {
 
     const updateQuote = async () => {
       try {
-        const params = new URLSearchParams({
-          exchange: activeExchange,
-          token: activeToken,
-        });
+        const params = new URLSearchParams({ exchange: activeExchange, token: activeToken });
         const response = await fetch(`/api/public/market-feed?${params.toString()}`, {
           signal: controller.signal,
         });
@@ -352,11 +324,7 @@ export function EquityInvestmentsComponent() {
 
         setSelectedStock((stock) =>
           stock.id === activeStockId
-            ? {
-                ...stock,
-                price: livePrice,
-                dayChangePct: Number.isFinite(changePct) ? changePct : 0,
-              }
+            ? { ...stock, price: livePrice, dayChangePct: Number.isFinite(changePct) ? changePct : 0 }
             : stock,
         );
 
@@ -429,17 +397,8 @@ export function EquityInvestmentsComponent() {
     (h) => h.symbol === selectedStock.symbol && h.exchange === selectedStock.exchange,
   );
 
-  const canBuy =
-    Boolean(selectedStock.id) &&
-    hasLivePrice &&
-    !isQtyInvalid &&
-    portfolio.availableCash >= totalOrderAmount;
-
-  const canSell =
-    Boolean(selectedStock.id) &&
-    hasLivePrice &&
-    !isQtyInvalid &&
-    Boolean(existingHolding && existingHolding.qty >= validQty);
+  const canBuy = Boolean(selectedStock.id) && hasLivePrice && !isQtyInvalid && portfolio.availableCash >= totalOrderAmount;
+  const canSell = Boolean(selectedStock.id) && hasLivePrice && !isQtyInvalid && Boolean(existingHolding && existingHolding.qty >= validQty);
 
   const handleSelectStock = (stock: CatalogStock) => {
     setSelectedStock({ ...stock, price: 0, dayChangePct: 0 });
@@ -449,22 +408,14 @@ export function EquityInvestmentsComponent() {
   };
 
   const handleTradeHolding = async (holding: EquityHolding) => {
-    if (
-      selectedStock.symbol === holding.symbol &&
-      selectedStock.exchange === holding.exchange &&
-      selectedStock.id
-    ) {
+    if (selectedStock.symbol === holding.symbol && selectedStock.exchange === holding.exchange && selectedStock.id) {
       window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
 
     setTradingRowId(holding.id);
     try {
-      const params = new URLSearchParams({
-        q: holding.symbol,
-        exchange: holding.exchange,
-        limit: "20",
-      });
+      const params = new URLSearchParams({ q: holding.symbol, exchange: holding.exchange, limit: "20" });
       const response = await fetch(`/api/public/equity-stocks?${params.toString()}`);
       const data = (await response.json()) as CatalogResponse;
       if (!response.ok || data.status !== "OK") {
@@ -472,24 +423,16 @@ export function EquityInvestmentsComponent() {
       }
       const list = data.stocks ?? [];
       const exact = list.find(
-        (stock) =>
-          stock.symbol.toUpperCase() === holding.symbol.toUpperCase() &&
-          stock.exchange === holding.exchange,
+        (stock) => stock.symbol.toUpperCase() === holding.symbol.toUpperCase() && stock.exchange === holding.exchange,
       );
       if (!exact) {
-        showNotification(
-          "error",
-          `Could not find ${holding.symbol} (${holding.exchange}) in the current stock catalog.`,
-        );
+        showNotification("error", `Could not find ${holding.symbol} (${holding.exchange}) in the current stock catalog.`);
         return;
       }
       handleSelectStock(exact);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (error) {
-      showNotification(
-        "error",
-        error instanceof Error ? error.message : "Failed to load stock details.",
-      );
+      showNotification("error", error instanceof Error ? error.message : "Failed to load stock details.");
     } finally {
       setTradingRowId(null);
     }
@@ -500,22 +443,14 @@ export function EquityInvestmentsComponent() {
 
     if (orderSide === "BUY") {
       if (!canBuy) return;
-
       let updatedHoldings: EquityHolding[];
       if (existingHolding) {
         const newQty = existingHolding.qty + validQty;
         const newInvested = existingHolding.totalInvested + totalOrderAmount;
         const newAvg = newInvested / newQty;
-
         updatedHoldings = portfolio.holdings.map((h) =>
           h.symbol === selectedStock.symbol && h.exchange === selectedStock.exchange
-            ? {
-                ...h,
-                qty: newQty,
-                avgBuyPrice: newAvg,
-                totalInvested: newInvested,
-                currentPrice: selectedStock.price,
-              }
+            ? { ...h, qty: newQty, avgBuyPrice: newAvg, totalInvested: newInvested, currentPrice: selectedStock.price }
             : h,
         );
       } else {
@@ -531,12 +466,10 @@ export function EquityInvestmentsComponent() {
         };
         updatedHoldings = [newHolding, ...portfolio.holdings];
       }
-
       const updatedState: EquityPortfolioState = {
         availableCash: portfolio.availableCash - totalOrderAmount,
         holdings: updatedHoldings,
       };
-
       savePortfolio(updatedState);
       setPortfolio(updatedState);
       showNotification(
@@ -545,7 +478,6 @@ export function EquityInvestmentsComponent() {
       );
     } else {
       if (!canSell || !existingHolding) return;
-
       let updatedHoldings: EquityHolding[];
       if (existingHolding.qty === validQty) {
         updatedHoldings = portfolio.holdings.filter(
@@ -554,24 +486,16 @@ export function EquityInvestmentsComponent() {
       } else {
         const remainingQty = existingHolding.qty - validQty;
         const remainingInvested = remainingQty * existingHolding.avgBuyPrice;
-
         updatedHoldings = portfolio.holdings.map((h) =>
           h.symbol === selectedStock.symbol && h.exchange === selectedStock.exchange
-            ? {
-                ...h,
-                qty: remainingQty,
-                totalInvested: remainingInvested,
-                currentPrice: selectedStock.price,
-              }
+            ? { ...h, qty: remainingQty, totalInvested: remainingInvested, currentPrice: selectedStock.price }
             : h,
         );
       }
-
       const updatedState: EquityPortfolioState = {
         availableCash: portfolio.availableCash + totalOrderAmount,
         holdings: updatedHoldings,
       };
-
       savePortfolio(updatedState);
       setPortfolio(updatedState);
       showNotification(
@@ -588,7 +512,6 @@ export function EquityInvestmentsComponent() {
 
   return (
     <div className="max-w-7xl mx-auto space-y-5 pb-12 text-slate-100">
-      {/* Top Banner HUD */}
       <header className="flex flex-wrap items-center justify-between gap-4 p-5 rounded-2xl bg-[#151a23] border border-[#22283a] shadow-lg">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
@@ -596,9 +519,7 @@ export function EquityInvestmentsComponent() {
             <span>Equity Investments Realm (NSE &amp; BSE Cash Delivery)</span>
           </div>
           <div className="text-xl md:text-2xl font-black text-white flex items-baseline gap-2">
-            <span>
-              ₹{totalPortfolioWealth.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
-            </span>
+            <span>₹{totalPortfolioWealth.toLocaleString("en-IN", { maximumFractionDigits: 0 })}</span>
             <span className="text-slate-500 text-xs font-normal">Total Net Worth</span>
           </div>
         </div>
@@ -613,7 +534,6 @@ export function EquityInvestmentsComponent() {
         </button>
       </header>
 
-      {/* Portfolio Summary Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="p-4 rounded-2xl bg-[#151a23] border border-[#22283a] space-y-1">
           <span className="text-[11px] text-slate-400 uppercase font-semibold">Total Invested</span>
@@ -630,19 +550,9 @@ export function EquityInvestmentsComponent() {
         </div>
 
         <div className="p-4 rounded-2xl bg-[#151a23] border border-[#22283a] space-y-1">
-          <span className="text-[11px] text-slate-400 uppercase font-semibold">
-            Unrealized Returns
-          </span>
-          <div
-            className={`text-lg font-black font-mono flex items-center gap-1 ${
-              totalUnrealizedPnL >= 0 ? "text-emerald-400" : "text-rose-400"
-            }`}
-          >
-            {totalUnrealizedPnL >= 0 ? (
-              <ArrowUpRight className="w-4 h-4" />
-            ) : (
-              <ArrowDownRight className="w-4 h-4" />
-            )}
+          <span className="text-[11px] text-slate-400 uppercase font-semibold">Unrealized Returns</span>
+          <div className={`text-lg font-black font-mono flex items-center gap-1 ${totalUnrealizedPnL >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+            {totalUnrealizedPnL >= 0 ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
             <span>
               {totalUnrealizedPnL >= 0
                 ? `+₹${totalUnrealizedPnL.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`
@@ -662,7 +572,6 @@ export function EquityInvestmentsComponent() {
         </div>
       </div>
 
-      {/* UNIVERSAL SEARCH BAR */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex rounded-xl bg-[#151a23] border border-[#22283a] p-1 text-xs">
@@ -672,9 +581,7 @@ export function EquityInvestmentsComponent() {
                 type="button"
                 onClick={() => setExchangeFilter(exch)}
                 className={`px-3 py-1 rounded-lg font-bold transition-all ${
-                  exchangeFilter === exch
-                    ? "bg-emerald-500 text-slate-950 font-black shadow"
-                    : "text-slate-400 hover:text-white"
+                  exchangeFilter === exch ? "bg-emerald-500 text-slate-950 font-black shadow" : "text-slate-400 hover:text-white"
                 }`}
               >
                 {exch}
@@ -682,12 +589,7 @@ export function EquityInvestmentsComponent() {
             ))}
           </div>
 
-          <div
-            className={`text-xs flex items-center gap-2 ${
-              catalogStatus === "error" ? "text-rose-400" : "text-slate-400"
-            }`}
-            role="status"
-          >
+          <div className={`text-xs flex items-center gap-2 ${catalogStatus === "error" ? "text-rose-400" : "text-slate-400"}`} role="status">
             {catalogStatus === "loading" && <span>Connecting to NSE &amp; BSE catalog...</span>}
             {catalogStatus === "error" && (
               <>
@@ -737,7 +639,6 @@ export function EquityInvestmentsComponent() {
             )}
           </div>
 
-          {/* Server-Ranked Autocomplete Dropdown */}
           {searchQuery.trim().length > 0 && (
             <div className="absolute z-30 left-0 right-0 mt-2 bg-[#151a23] border border-[#2c354a] rounded-2xl shadow-2xl overflow-hidden max-h-80 overflow-y-auto">
               {searchLoading ? (
@@ -754,5 +655,315 @@ export function EquityInvestmentsComponent() {
                 <>
                   {searchMeta.truncated && (
                     <div className="px-3.5 py-2 text-[11px] text-amber-300 bg-amber-500/10 border-b border-[#1f2638]">
-                      Showing top {searchResults.length} of{" "}
-                      {searchMeta.matched
+                      Showing top {searchResults.length} of {searchMeta.matched.toLocaleString("en-IN")} matches — type more letters to narrow results.
+                    </div>
+                  )}
+                  {searchResults.map((stock) => (
+                    <button
+                      key={stock.id}
+                      type="button"
+                      onClick={() => handleSelectStock(stock)}
+                      className="w-full text-left p-3.5 hover:bg-[#1f2638] cursor-pointer flex justify-between items-center border-b border-[#1f2638] last:border-none transition-colors"
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-black font-mono ${stock.exchange === "NSE" ? "bg-blue-500/20 text-blue-400 border border-blue-500/30" : "bg-purple-500/20 text-purple-400 border border-purple-500/30"}`}>
+                          {stock.exchange}
+                        </span>
+                        <div>
+                          <div className="text-xs font-black text-white">{stock.symbol}</div>
+                          <div className="text-[11px] text-slate-400">{stock.name}</div>
+                        </div>
+                      </div>
+                      <div className="text-[11px] font-bold text-slate-400">Select for live quote</div>
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {notification && (
+        <div className={`flex items-center gap-2 p-3 rounded-xl border text-xs font-bold ${notification.type === "success" ? "bg-emerald-950/60 border-emerald-500/60 text-emerald-300" : "bg-rose-950/60 border-rose-500/60 text-rose-300"}`}>
+          {notification.type === "success" ? <CheckCircle className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+          <span>{notification.text}</span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-7 bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-6 flex flex-col justify-between">
+          <div>
+            <div className="flex flex-wrap justify-between items-start gap-3 border-b border-[#22283a] pb-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-black font-mono ${selectedStock.exchange === "NSE" ? "bg-blue-500/20 text-blue-400" : "bg-purple-500/20 text-purple-400"}`}>
+                    {selectedStock.exchange}
+                  </span>
+                  <span className="text-xs font-bold text-slate-400 font-mono">
+                    Token: {selectedStock.token || "—"}
+                  </span>
+                </div>
+                <h2 className="text-2xl font-black text-white mt-1">
+                  {selectedStock.name || (catalogStatus === "loading" ? "Loading stock catalog..." : "Select a stock")}
+                </h2>
+                <span className="text-xs font-bold text-slate-300 font-mono">
+                  {selectedStock.symbol ? `Symbol: ${selectedStock.symbol}` : "Search to select an NSE or BSE listing"}
+                </span>
+              </div>
+
+              <div className="text-right">
+                <div className="text-2xl font-black text-emerald-400 font-mono">{selectedPriceLabel}</div>
+                <div className={`text-xs font-bold ${selectedStock.price > 0 ? (selectedStock.dayChangePct >= 0 ? "text-emerald-400" : "text-rose-400") : "text-slate-400"}`}>
+                  {selectedStock.price > 0
+                    ? `${selectedStock.dayChangePct >= 0 ? "+" : ""}${selectedStock.dayChangePct.toFixed(2)}% Today`
+                    : quoteStatus === "loading"
+                      ? "Fetching quote..."
+                      : quoteStatus === "unavailable"
+                        ? quoteMessage || "Live quote unavailable"
+                        : "Select a stock"}
+                </div>
+              </div>
+            </div>
+
+            {quoteStatus === "unavailable" && quoteMessage && (
+              <div className="mt-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>{quoteMessage}</span>
+              </div>
+            )}
+
+            <div className="my-6 p-4 rounded-2xl bg-[#0f141d] border border-[#1f2638] space-y-2">
+              <span className="text-[11px] font-bold text-slate-400 uppercase">Portfolio Position</span>
+              <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                <div>
+                  <span className="text-slate-500">Shares Owned:</span>
+                  <div className="font-bold text-white font-mono">{existingHolding ? existingHolding.qty : 0} Qty</div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Avg Buy Price:</span>
+                  <div className="font-bold text-white font-mono">
+                    {existingHolding ? `₹${existingHolding.avgBuyPrice.toFixed(2)}` : "—"}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Invested:</span>
+                  <div className="font-bold text-white font-mono">
+                    {existingHolding ? `₹${existingHolding.totalInvested.toLocaleString("en-IN", { maximumFractionDigits: 0 })}` : "₹0"}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 p-3.5 rounded-xl bg-[#101622] border border-[#1e273a] text-xs text-slate-400">
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
+            <span>100% Cash Delivery (CNC). Ring-fenced from F&amp;O margin. Never subject to 3:15 PM liquidation.</span>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-4">
+          <div className="flex justify-between items-center border-b border-[#22283a] pb-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-black uppercase tracking-wider text-slate-300">CNC Delivery Ticket</span>
+              <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                <Lock className="w-2.5 h-2.5" /> Market Only
+              </span>
+            </div>
+            <span className="text-sm font-black font-mono text-emerald-400">{selectedPriceLabel}</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setOrderSide("BUY")}
+              className={`py-2.5 rounded-xl font-bold text-xs uppercase ${orderSide === "BUY" ? "bg-emerald-500 text-slate-950 font-black" : "bg-[#1c2331] text-slate-400"}`}
+            >
+              Buy Delivery
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrderSide("SELL")}
+              className={`py-2.5 rounded-xl font-bold text-xs uppercase ${orderSide === "SELL" ? "bg-rose-500 text-white font-black" : "bg-[#1c2331] text-slate-400"}`}
+            >
+              Sell Holding
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex justify-between text-xs text-slate-400">
+              <span>Quantity (Shares)</span>
+              <span className="font-mono text-white">
+                {selectedStock.symbol ? `${selectedStock.symbol} (${selectedStock.exchange})` : "—"}
+              </span>
+            </div>
+            <div className="flex items-center bg-[#0f141d] border border-[#22283a] rounded-xl p-1">
+              <button
+                type="button"
+                onClick={() => adjustQty(-5)}
+                className="w-10 h-8 flex items-center justify-center rounded-lg bg-[#1a2130] text-white"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={sharesQtyInput}
+                onChange={(e) => setSharesQtyInput(e.target.value)}
+                className={`w-full text-center bg-transparent font-bold font-mono text-sm focus:outline-none ${isQtyInvalid ? "text-rose-400" : "text-white"}`}
+              />
+              <button
+                type="button"
+                onClick={() => adjustQty(5)}
+                className="w-10 h-8 flex items-center justify-center rounded-lg bg-[#1a2130] text-white"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {isQtyInvalid && (
+              <div className="text-[10px] font-bold text-rose-400">Enter a whole number of shares (1 or more).</div>
+            )}
+          </div>
+
+          <div className="space-y-2 pt-2 text-xs border-t border-[#22283a]">
+            <div className="flex justify-between">
+              <span className="text-slate-400">Entry Price (Locked LTP):</span>
+              <span className="text-white font-bold font-mono">{selectedPriceLabel}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Capital Required:</span>
+              <span className="text-white font-black font-mono text-sm">
+                {hasLivePrice && !isQtyInvalid ? `₹${totalOrderAmount.toLocaleString("en-IN", { maximumFractionDigits: 0 })}` : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between text-[11px] text-slate-400">
+              <span>Available Cash:</span>
+              <span className="font-mono text-amber-400">
+                ₹{portfolio.availableCash.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+              </span>
+            </div>
+            <div className="text-[10px] text-slate-500">
+              Manual price input is disabled. Orders execute at the live market price.
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={orderSide === "BUY" ? !canBuy : !canSell}
+            onClick={handleExecuteCNCOrder}
+            className={`w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-transform active:scale-[0.98] ${
+              orderSide === "BUY"
+                ? canBuy
+                  ? "bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-500/20"
+                  : "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
+                : canSell
+                  ? "bg-rose-500 text-white shadow-lg shadow-rose-500/20"
+                  : "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
+            }`}
+          >
+            {orderSide === "BUY"
+              ? canBuy
+                ? `Buy ${validQty} Shares of ${selectedStock.symbol} (${selectedStock.exchange})`
+                : !hasLivePrice
+                  ? quoteStatus === "loading"
+                    ? "Loading live quote..."
+                    : "Live quote unavailable"
+                  : isQtyInvalid
+                    ? "Enter Valid Quantity"
+                    : "Insufficient Cash Balance"
+              : canSell
+                ? `Sell ${validQty} Shares of ${selectedStock.symbol} (${selectedStock.exchange})`
+                : !hasLivePrice
+                  ? quoteStatus === "loading"
+                    ? "Loading live quote..."
+                    : "Live quote unavailable"
+                  : isQtyInvalid
+                    ? "Enter Valid Quantity"
+                    : "Insufficient Holding Qty"}
+          </button>
+        </div>
+      </div>
+
+      <div className="bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-4 shadow-xl">
+        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-[#22283a] pb-3">
+          <div>
+            <h3 className="text-sm font-black text-white uppercase tracking-wider">
+              Portfolio Holdings ({portfolio.holdings.length})
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Click Trade on any holding to fetch its latest Angel One quote.
+            </p>
+          </div>
+          <span className="text-xs font-mono font-bold text-slate-400">
+            Total Invested: ₹{totalInvested.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+          </span>
+        </div>
+
+        {portfolio.holdings.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500">
+            No stock holdings yet. Use the search bar above to find and buy delivery shares across NSE &amp; BSE.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="text-slate-400 border-b border-[#1f2638]">
+                  <th className="pb-2">Stock</th>
+                  <th className="pb-2">Exch</th>
+                  <th className="pb-2">Qty</th>
+                  <th className="pb-2">Avg Buy</th>
+                  <th className="pb-2">LTP</th>
+                  <th className="pb-2">Current Val</th>
+                  <th className="pb-2">Total P&amp;L</th>
+                  <th className="pb-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1f2638]">
+                {portfolio.holdings.map((h) => {
+                  const pnl = h.qty * h.currentPrice - h.totalInvested;
+                  const pnlPct = h.totalInvested > 0 ? (pnl / h.totalInvested) * 100 : 0;
+
+                  return (
+                    <tr key={h.id} className="text-white font-mono">
+                      <td className="py-3 font-bold">
+                        <div>{h.symbol}</div>
+                        <div className="text-[10px] text-slate-400 font-normal">{h.name}</div>
+                      </td>
+                      <td className="py-3">
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300 font-bold">
+                          {h.exchange}
+                        </span>
+                      </td>
+                      <td className="py-3 font-bold">{h.qty}</td>
+                      <td className="py-3">₹{h.avgBuyPrice.toFixed(2)}</td>
+                      <td className="py-3 text-emerald-400">₹{h.currentPrice.toFixed(2)}</td>
+                      <td className="py-3">
+                        ₹{(h.qty * h.currentPrice).toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+                      </td>
+                      <td className={`py-3 font-black ${pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {pnl >= 0 ? `+₹${pnl.toFixed(0)}` : `-₹${Math.abs(pnl).toFixed(0)}`} ({pnlPct >= 0 ? `+${pnlPct.toFixed(1)}%` : `${pnlPct.toFixed(1)}%`})
+                      </td>
+                      <td className="py-3 text-right">
+                        <button
+                          type="button"
+                          disabled={tradingRowId === h.id}
+                          onClick={() => void handleTradeHolding(h)}
+                          className="px-2.5 py-1 rounded-lg bg-[#252f42] hover:bg-emerald-600 disabled:opacity-60 text-slate-200 hover:text-white text-[11px] font-bold transition-colors"
+                        >
+                          {tradingRowId === h.id ? "Loading..." : "Trade"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default EquityInvestmentsComponent;
