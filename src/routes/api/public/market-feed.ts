@@ -1,8 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-const TOKENS: Record<string, string> = {
+type Exchange = "NSE" | "BSE" | "NFO";
+
+const DEFAULT_TOKENS: Record<string, string> = {
   "99926000": "NIFTY",
   "99926009": "BANKNIFTY",
+  "99926037": "FINNIFTY",
   "2885": "RELIANCE",
   "11536": "TCS",
   "1333": "HDFCBANK",
@@ -10,9 +13,15 @@ const TOKENS: Record<string, string> = {
 
 const AUTH_TTL_MS = 20 * 60 * 1000;
 const QUOTE_CACHE_MS = 1_500;
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_BATCH_TOKENS = 50;
+const MAX_CACHE_ENTRIES = 20;
 
 type AngelSession = { jwt: string; expiresAt: number };
+
 type Quote = {
+  token: string;
+  exchange: Exchange;
   symbol: string;
   ltp: number;
   change: number;
@@ -23,10 +32,16 @@ type Quote = {
   close: number;
 };
 
+type CachedQuotes = {
+  quotes: Quote[];
+  timestamp: string;
+  expiresAt: number;
+};
+
 let angelSession: AngelSession | undefined;
 let loginPromise: Promise<string> | undefined;
-let quotePromise: Promise<Quote[]> | undefined;
-let quoteCache: { quotes: Quote[]; timestamp: string; expiresAt: number } | undefined;
+const batchCache = new Map<string, CachedQuotes>();
+const inFlightBatches = new Map<string, Promise<Quote[]>>();
 
 /** Decode a Base32 (RFC 4648) secret into raw bytes — no external packages. */
 function base32ToBytes(secret: string): Uint8Array {
@@ -110,12 +125,19 @@ async function readAngelJson<T>(response: Response, operation: string): Promise<
   if (!response.ok) {
     const message =
       typeof payload === "object" && payload !== null && "message" in payload
-        ? String(payload.message)
+        ? String((payload as Record<string, unknown>)["message"])
         : response.statusText;
     throw new Error(`Angel One ${operation} failed (${response.status}): ${message}`);
   }
 
   return payload as T;
+}
+
+function isSessionError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /401|unauthor|token|session|expired|ag8001|ag8002|ab1007/i.test(error.message)
+  );
 }
 
 async function login(apiKey: string, clientCode: string, pin: string, totpSecret: string) {
@@ -130,15 +152,20 @@ async function login(apiKey: string, clientCode: string, pin: string, totpSecret
         method: "POST",
         headers: angelHeaders(apiKey),
         body: JSON.stringify({ clientcode: clientCode, password: pin, totp }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       },
     );
     const data = await readAngelJson<{
       status?: boolean;
+      errorcode?: string;
       message?: string;
       data?: { jwtToken?: string };
     }>(response, "login");
     const jwt = data.data?.jwtToken;
-    if (!data.status || !jwt) throw new Error(data.message || "SmartAPI authentication failed.");
+    if (!data.status || !jwt) {
+      const code = data.errorcode ? ` [${data.errorcode}]` : "";
+      throw new Error(`${data.message || "SmartAPI authentication failed."}${code}`);
+    }
     angelSession = { jwt, expiresAt: Date.now() + AUTH_TTL_MS };
     return jwt;
   })().finally(() => {
@@ -151,27 +178,50 @@ async function login(apiKey: string, clientCode: string, pin: string, totpSecret
 async function fetchQuotes(
   apiKey: string,
   jwt: string,
-  exchangeTokens: Record<string, string[]> = { NSE: Object.keys(TOKENS) },
+  exchangeTokens: Partial<Record<Exchange, string[]>>,
 ): Promise<Quote[]> {
+  const tokenToExchange = new Map<string, Exchange>();
+  for (const [exch, tokens] of Object.entries(exchangeTokens)) {
+    if (exch !== "NSE" && exch !== "BSE" && exch !== "NFO") continue;
+    if (!tokens) continue;
+    for (const token of tokens) {
+      tokenToExchange.set(token, exch);
+    }
+  }
+
   const response = await fetch(
     "https://apiconnect.angelbroking.com/rest/secure/angelbroking/market/v1/quote",
     {
       method: "POST",
       headers: angelHeaders(apiKey, jwt),
       body: JSON.stringify({ mode: "FULL", exchangeTokens }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     },
   );
   const data = await readAngelJson<{
     status?: boolean;
+    errorcode?: string;
     data?: { fetched?: Array<Record<string, unknown>> };
     message?: string;
   }>(response, "quote request");
-  if (data.status === false) throw new Error(data.message || "SmartAPI quote request failed.");
+  if (data.status === false) {
+    const code = data.errorcode ? ` [${data.errorcode}]` : "";
+    throw new Error(`${data.message || "SmartAPI quote request failed."}${code}`);
+  }
 
   return (data.data?.fetched ?? []).map((quote) => {
     const token = String(quote["symbolToken"] ?? "");
+    const rawExch = String(quote["exchange"] ?? "").toUpperCase();
+    const exchange: Exchange =
+      rawExch === "NSE" || rawExch === "BSE" || rawExch === "NFO"
+        ? rawExch
+        : tokenToExchange.get(token) ?? "NSE";
+    const defaultSymbol = exchange === "NSE" ? DEFAULT_TOKENS[token] : undefined;
+
     return {
-      symbol: TOKENS[token] ?? String(quote["tradingSymbol"] ?? token),
+      token,
+      exchange,
+      symbol: defaultSymbol ?? String(quote["tradingSymbol"] ?? token),
       ltp: Number(quote["ltp"] ?? 0),
       change: Number(quote["netChange"] ?? 0),
       changePercent: Number(quote["percentChange"] ?? 0),
@@ -183,30 +233,149 @@ async function fetchQuotes(
   });
 }
 
+function parseTokenList(raw: string | null): string[] | null {
+  if (!raw || raw.trim() === "") return [];
+  const parts = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const unique = new Set<string>();
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    unique.add(part);
+  }
+  return Array.from(unique);
+}
+
+function buildCacheKey(exchangeTokens: Partial<Record<Exchange, string[]>>): string {
+  const exchanges: Exchange[] = ["NSE", "BSE", "NFO"];
+  const segments: string[] = [];
+  for (const exch of exchanges) {
+    const tokens = exchangeTokens[exch];
+    if (!tokens || tokens.length === 0) continue;
+    const sorted = [...tokens].sort();
+    segments.push(`${exch}:${sorted.join(",")}`);
+  }
+  return segments.join("|");
+}
+
+function setCacheEntry(key: string, entry: CachedQuotes): void {
+  if (batchCache.has(key)) {
+    batchCache.delete(key);
+  } else if (batchCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = batchCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      batchCache.delete(oldestKey);
+    }
+  }
+  batchCache.set(key, entry);
+}
+
+async function fetchQuotesWithRetry(
+  apiKey: string,
+  clientCode: string,
+  pin: string,
+  totpSecret: string,
+  exchangeTokens: Partial<Record<Exchange, string[]>>,
+): Promise<{ quotes: Quote[]; timestamp: string }> {
+  const key = buildCacheKey(exchangeTokens);
+  const cached = batchCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { quotes: cached.quotes, timestamp: cached.timestamp };
+  }
+
+  let promise = inFlightBatches.get(key);
+  if (!promise) {
+    promise = (async () => {
+      const jwt = await login(apiKey, clientCode, pin, totpSecret);
+      try {
+        return await fetchQuotes(apiKey, jwt, exchangeTokens);
+      } catch (error) {
+        if (!isSessionError(error)) throw error;
+        angelSession = undefined;
+        const freshJwt = await login(apiKey, clientCode, pin, totpSecret);
+        return fetchQuotes(apiKey, freshJwt, exchangeTokens);
+      }
+    })().finally(() => {
+      inFlightBatches.delete(key);
+    });
+    inFlightBatches.set(key, promise);
+  }
+
+  const quotes = await promise;
+  const timestamp = new Date().toISOString();
+  if (quotes.length > 0) {
+    setCacheEntry(key, { quotes, timestamp, expiresAt: Date.now() + QUOTE_CACHE_MS });
+  }
+  return { quotes, timestamp };
+}
+
 export const Route = createFileRoute("/api/public/market-feed")({
   server: {
     handlers: {
       GET: async ({ request }) => {
+        const noStore = { "cache-control": "no-store" };
         const url = new URL(request.url);
-        const exchange = url.searchParams.get("exchange");
-        const token = url.searchParams.get("token");
-        const isInstrumentQuote = exchange !== null || token !== null;
-        if (
-          isInstrumentQuote &&
-          ((!exchange || !token) || (exchange !== "NSE" && exchange !== "BSE") || !/^\d+$/.test(token))
-        ) {
-          return Response.json(
-            { status: "INVALID_REQUEST", message: "Provide a valid NSE/BSE exchange and numeric token." },
-            { status: 400, headers: { "cache-control": "no-store" } },
-          );
+
+        const rawExchange = url.searchParams.get("exchange");
+        const rawToken = url.searchParams.get("token");
+        const isInstrumentQuote = rawExchange !== null || rawToken !== null;
+
+        const rawNse = url.searchParams.get("nse");
+        const rawBse = url.searchParams.get("bse");
+        const rawNfo = url.searchParams.get("nfo");
+        const isBatchQuote = rawNse !== null || rawBse !== null || rawNfo !== null;
+
+        let batchExchangeTokens: Partial<Record<Exchange, string[]>> | null = null;
+
+        if (isInstrumentQuote) {
+          const exchUpper = rawExchange?.toUpperCase() ?? "";
+          if (
+            (exchUpper !== "NSE" && exchUpper !== "BSE" && exchUpper !== "NFO") ||
+            !rawToken ||
+            !/^\d+$/.test(rawToken)
+          ) {
+            return Response.json(
+              {
+                status: "INVALID_REQUEST",
+                message: "Provide a valid NSE/BSE/NFO exchange and numeric token.",
+              },
+              { status: 400, headers: noStore },
+            );
+          }
+        } else if (isBatchQuote) {
+          const nseTokens = parseTokenList(rawNse);
+          const bseTokens = parseTokenList(rawBse);
+          const nfoTokens = parseTokenList(rawNfo);
+          if (nseTokens === null || bseTokens === null || nfoTokens === null) {
+            return Response.json(
+              {
+                status: "INVALID_REQUEST",
+                message: "Batch token parameters must contain comma-separated numeric tokens.",
+              },
+              { status: 400, headers: noStore },
+            );
+          }
+          const totalCount = nseTokens.length + bseTokens.length + nfoTokens.length;
+          if (totalCount === 0 || totalCount > MAX_BATCH_TOKENS) {
+            return Response.json(
+              {
+                status: "INVALID_REQUEST",
+                message: `Provide between 1 and ${MAX_BATCH_TOKENS} total tokens per batch request.`,
+              },
+              { status: 400, headers: noStore },
+            );
+          }
+          batchExchangeTokens = {};
+          if (nseTokens.length > 0) batchExchangeTokens.NSE = nseTokens;
+          if (bseTokens.length > 0) batchExchangeTokens.BSE = bseTokens;
+          if (nfoTokens.length > 0) batchExchangeTokens.NFO = nfoTokens;
         }
 
         const apiKey = process.env["ANGEL_API_KEY"];
         const clientCode = process.env["ANGEL_CLIENT_CODE"];
         const pin = process.env["ANGEL_PIN"];
         const totpSecret = process.env["ANGEL_TOTP_SECRET"];
-
-        const noStore = { "cache-control": "no-store" };
 
         if (!apiKey || !clientCode || !pin || !totpSecret) {
           return Response.json(
@@ -220,65 +389,40 @@ export const Route = createFileRoute("/api/public/market-feed")({
         }
 
         try {
-          if (isInstrumentQuote && exchange && token) {
-            const fetchInstrumentQuote = async () => {
-              const jwt = await login(apiKey, clientCode, pin, totpSecret);
-              try {
-                return await fetchQuotes(apiKey, jwt, { [exchange]: [token] });
-              } catch (error) {
-                if (!(error instanceof Error) || !/401|unauthor|token|session/i.test(error.message)) {
-                  throw error;
-                }
-                angelSession = undefined;
-                return fetchQuotes(apiKey, await login(apiKey, clientCode, pin, totpSecret), {
-                  [exchange]: [token],
-                });
-              }
-            };
-            const quote = (await fetchInstrumentQuote())[0] ?? null;
+          if (isInstrumentQuote && rawExchange && rawToken) {
+            const exch = rawExchange.toUpperCase() as Exchange;
+            const { quotes, timestamp } = await fetchQuotesWithRetry(
+              apiKey,
+              clientCode,
+              pin,
+              totpSecret,
+              { [exch]: [rawToken] },
+            );
+            const quote = quotes[0] ?? null;
             return Response.json(
               {
                 status: quote ? "LIVE_CONNECTED" : "NO_DATA",
-                timestamp: new Date().toISOString(),
+                timestamp,
                 quote,
               },
-              { headers: { "cache-control": "no-store" } },
-            );
-          }
-
-          if (quoteCache && quoteCache.expiresAt > Date.now()) {
-            return Response.json(
-              { status: "LIVE_CONNECTED", timestamp: quoteCache.timestamp, quotes: quoteCache.quotes },
               { headers: noStore },
             );
           }
 
-          if (!quotePromise) {
-            quotePromise = (async () => {
-              const jwt = await login(apiKey, clientCode, pin, totpSecret);
-              try {
-                return await fetchQuotes(apiKey, jwt);
-              } catch (error) {
-                if (!(error instanceof Error) || !/401|unauthor|token|session/i.test(error.message)) {
-                  throw error;
-                }
-                angelSession = undefined;
-                return fetchQuotes(apiKey, await login(apiKey, clientCode, pin, totpSecret));
-              }
-            })().finally(() => {
-              quotePromise = undefined;
-            });
-          }
+          const targetTokens: Partial<Record<Exchange, string[]>> =
+            batchExchangeTokens ?? { NSE: Object.keys(DEFAULT_TOKENS) };
 
-          const quotes = await quotePromise;
-          const timestamp = new Date().toISOString();
-          if (quotes.length) {
-            quoteCache = { quotes, timestamp, expiresAt: Date.now() + QUOTE_CACHE_MS };
-          }
+          const { quotes, timestamp } = await fetchQuotesWithRetry(
+            apiKey,
+            clientCode,
+            pin,
+            totpSecret,
+            targetTokens,
+          );
 
           return Response.json(
             {
-              status: quotes.length ? "LIVE_CONNECTED" : "NO_DATA",
+              status: quotes.length > 0 ? "LIVE_CONNECTED" : "NO_DATA",
               timestamp,
               quotes,
             },
