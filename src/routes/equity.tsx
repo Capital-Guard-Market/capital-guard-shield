@@ -14,6 +14,7 @@ import {
   Minus,
   Lock,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
 
 export const Route = createFileRoute("/equity")({
@@ -46,6 +47,7 @@ interface CatalogStock {
 
 interface StockItem extends CatalogStock {
   price: number;
+  prevClose: number;
   dayChangePct: number;
 }
 
@@ -67,11 +69,13 @@ const EMPTY_STOCK: StockItem = {
   token: "",
   exchange: "NSE",
   price: 0,
+  prevClose: 0,
   dayChangePct: 0,
 };
 
 const STORAGE_KEY = "capitalguard_equity_store_v2";
 const SEARCH_LIMIT = 50;
+const POLL_INTERVAL_MS = 4_000;
 
 const DEFAULT_PORTFOLIO: EquityPortfolioState = {
   availableCash: 2500000,
@@ -98,6 +102,45 @@ const DEFAULT_PORTFOLIO: EquityPortfolioState = {
     },
   ],
 };
+
+function isMarketPollingWindow(now: Date = new Date()): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Kolkata",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+
+    const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
+    if (weekday === "Sat" || weekday === "Sun") return false;
+
+    const hour = Number(parts.find((p) => p.type === "hour")?.value);
+    const minute = Number(parts.find((p) => p.type === "minute")?.value);
+    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return true;
+
+    const mins = hour * 60 + minute;
+    // Mon-Fri 09:14 IST to 15:46 IST (continuous session + Closing Auction Session)
+    return mins >= 9 * 60 + 14 && mins <= 15 * 60 + 46;
+  } catch {
+    return true;
+  }
+}
+
+function formatIstClock(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true,
+    }).format(date);
+  } catch {
+    return "";
+  }
+}
 
 function loadPortfolio(): EquityPortfolioState {
   if (typeof window === "undefined") {
@@ -140,6 +183,9 @@ export function EquityInvestmentsComponent() {
 
   const [quoteStatus, setQuoteStatus] = useState<"idle" | "loading" | "live" | "unavailable">("idle");
   const [quoteMessage, setQuoteMessage] = useState<string>("");
+  const [pollingMode, setPollingMode] = useState<"active" | "hidden" | "closed" | "offline">("active");
+  const [lastUpdated, setLastUpdated] = useState<string>("");
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [exchangeFilter, setExchangeFilter] = useState<"ALL" | "NSE" | "BSE">("ALL");
@@ -157,6 +203,7 @@ export function EquityInvestmentsComponent() {
   const [tradingRowId, setTradingRowId] = useState<string | null>(null);
   const [notification, setNotification] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const notificationTimerRef = useRef<number | undefined>(undefined);
+  const manualRefreshRef = useRef<(() => void) | null>(null);
 
   const showNotification = useCallback((type: "success" | "error", text: string) => {
     setNotification({ type, text });
@@ -206,7 +253,9 @@ export function EquityInvestmentsComponent() {
         const exactReliance = list.find((s) => s.symbol === "RELIANCE" && s.exchange === "NSE");
         const initial = exactReliance ?? list[0];
         if (initial) {
-          setSelectedStock((prev) => (prev.id ? prev : { ...initial, price: 0, dayChangePct: 0 }));
+          setSelectedStock((prev) =>
+            prev.id ? prev : { ...initial, price: 0, prevClose: 0, dayChangePct: 0 },
+          );
         }
         setCatalogStatus("ready");
       })
@@ -285,14 +334,55 @@ export function EquityInvestmentsComponent() {
   const activeSymbol = selectedStock.symbol;
 
   useEffect(() => {
-    if (!activeStockId || !activeToken) return;
+    if (!activeStockId || !activeToken) {
+      manualRefreshRef.current = null;
+      return;
+    }
 
-    let isCurrent = true;
-    const controller = new AbortController();
+    let disposed = false;
+    let inFlight = false;
+    let timeoutId: number | undefined;
+    let activeController: AbortController | undefined;
+
     setQuoteStatus("loading");
     setQuoteMessage("");
+    setLastUpdated("");
+    setPollingMode(document.hidden ? "hidden" : isMarketPollingWindow() ? "active" : "closed");
 
-    const updateQuote = async () => {
+    const clearTimer = () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (disposed) return;
+      if (document.hidden) {
+        setPollingMode("hidden");
+        return;
+      }
+      if (!isMarketPollingWindow()) {
+        setPollingMode("closed");
+        return;
+      }
+      setPollingMode("active");
+      timeoutId = window.setTimeout(() => {
+        void runFetch(false);
+      }, POLL_INTERVAL_MS);
+    };
+
+    const runFetch = async (isManual: boolean) => {
+      if (disposed || inFlight) return;
+      clearTimer();
+      inFlight = true;
+      if (isManual) setIsRefreshing(true);
+
+      const controller = new AbortController();
+      activeController = controller;
+      let stopPolling = false;
+
       try {
         const params = new URLSearchParams({ exchange: activeExchange, token: activeToken });
         const response = await fetch(`/api/public/market-feed?${params.toString()}`, {
@@ -303,29 +393,32 @@ export function EquityInvestmentsComponent() {
         const data = (await response.json()) as {
           status?: string;
           message?: string;
-          quote?: { ltp?: number; changePercent?: number } | null;
+          quote?: { ltp?: number; changePercent?: number; close?: number } | null;
         };
 
-        const rawLtp = Number(data.quote?.ltp);
-        if (!isCurrent) return;
+        if (disposed || controller.signal.aborted) return;
 
+        const rawLtp = Number(data.quote?.ltp);
         if (!data.quote || !Number.isFinite(rawLtp) || rawLtp <= 0) {
           setQuoteStatus("unavailable");
-          setQuoteMessage(
-            data.status === "FALLBACK_OFFLINE"
-              ? "Angel One SmartAPI keys are not set in Vercel yet."
-              : data.message || "Live quote unavailable right now.",
-          );
+          if (data.status === "FALLBACK_OFFLINE") {
+            setQuoteMessage("Angel One SmartAPI keys are not set in Vercel yet.");
+            setPollingMode("offline");
+            stopPolling = true;
+          } else {
+            setQuoteMessage(data.message || "Live quote unavailable right now.");
+          }
           return;
         }
 
         const livePrice = rawLtp;
-        const changePct = Number(data.quote.changePercent ?? 0);
+        const rawChangePct = Number(data.quote.changePercent ?? 0);
+        const dayChangePct = Number.isFinite(rawChangePct) ? rawChangePct : 0;
+        const rawClose = Number(data.quote.close);
+        const prevClose = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : 0;
 
         setSelectedStock((stock) =>
-          stock.id === activeStockId
-            ? { ...stock, price: livePrice, dayChangePct: Number.isFinite(changePct) ? changePct : 0 }
-            : stock,
+          stock.id === activeStockId ? { ...stock, price: livePrice, prevClose, dayChangePct } : stock,
         );
 
         setPortfolio((current) => {
@@ -348,21 +441,53 @@ export function EquityInvestmentsComponent() {
 
         setQuoteStatus("live");
         setQuoteMessage("");
+        setLastUpdated(formatIstClock());
       } catch (error) {
-        if (isCurrent && !(error instanceof Error && error.name === "AbortError")) {
+        if (!disposed && !controller.signal.aborted && !(error instanceof Error && error.name === "AbortError")) {
           setQuoteStatus("unavailable");
           setQuoteMessage("Unable to reach the market quote server.");
+        }
+      } finally {
+        if (activeController === controller) {
+          inFlight = false;
+          activeController = undefined;
+        }
+        if (isManual && !disposed) {
+          setIsRefreshing(false);
+        }
+        if (!disposed && !controller.signal.aborted && !stopPolling) {
+          scheduleNext();
         }
       }
     };
 
-    void updateQuote();
-    const interval = window.setInterval(updateQuote, 15_000);
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+        activeController?.abort();
+        setPollingMode("hidden");
+      } else if (isMarketPollingWindow()) {
+        setPollingMode("active");
+        void runFetch(false);
+      } else {
+        setPollingMode("closed");
+      }
+    };
+
+    manualRefreshRef.current = () => {
+      void runFetch(true);
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    // Fetch once immediately on open/change so the latest live or closing price shows even after hours.
+    void runFetch(false);
 
     return () => {
-      isCurrent = false;
-      controller.abort();
-      window.clearInterval(interval);
+      disposed = true;
+      manualRefreshRef.current = null;
+      clearTimer();
+      activeController?.abort();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [activeStockId, activeExchange, activeToken, activeSymbol]);
 
@@ -401,9 +526,10 @@ export function EquityInvestmentsComponent() {
   const canSell = Boolean(selectedStock.id) && hasLivePrice && !isQtyInvalid && Boolean(existingHolding && existingHolding.qty >= validQty);
 
   const handleSelectStock = (stock: CatalogStock) => {
-    setSelectedStock({ ...stock, price: 0, dayChangePct: 0 });
+    setSelectedStock({ ...stock, price: 0, prevClose: 0, dayChangePct: 0 });
     setQuoteStatus("loading");
     setQuoteMessage("");
+    setLastUpdated("");
     setSearchQuery("");
   };
 
@@ -509,6 +635,22 @@ export function EquityInvestmentsComponent() {
     const base = isQtyInvalid ? 1 : parsedQty;
     setSharesQtyInput(String(Math.max(1, base + delta)));
   };
+
+  const pollingLabel =
+    pollingMode === "active"
+      ? "Live · 4s"
+      : pollingMode === "hidden"
+        ? "Paused (tab hidden)"
+        : pollingMode === "closed"
+          ? "Market closed"
+          : "SmartAPI offline";
+
+  const pollingBadgeClass =
+    pollingMode === "active"
+      ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+      : pollingMode === "offline"
+        ? "bg-rose-500/10 text-rose-400 border-rose-500/30"
+        : "bg-slate-800 text-slate-300 border-slate-700";
 
   return (
     <div className="max-w-7xl mx-auto space-y-5 pb-12 text-slate-100">
@@ -712,7 +854,7 @@ export function EquityInvestmentsComponent() {
                 </span>
               </div>
 
-              <div className="text-right">
+              <div className="text-right space-y-1">
                 <div className="text-2xl font-black text-emerald-400 font-mono">{selectedPriceLabel}</div>
                 <div className={`text-xs font-bold ${selectedStock.price > 0 ? (selectedStock.dayChangePct >= 0 ? "text-emerald-400" : "text-rose-400") : "text-slate-400"}`}>
                   {selectedStock.price > 0
@@ -723,6 +865,31 @@ export function EquityInvestmentsComponent() {
                         ? quoteMessage || "Live quote unavailable"
                         : "Select a stock"}
                 </div>
+                {selectedStock.prevClose > 0 && (
+                  <div className="text-[11px] font-mono text-slate-400">
+                    Prev Close: ₹{selectedStock.prevClose.toFixed(2)}
+                  </div>
+                )}
+                {selectedStock.id && (
+                  <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                    <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${pollingBadgeClass}`}>
+                      {pollingLabel}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => manualRefreshRef.current?.()}
+                      disabled={isRefreshing}
+                      title="Refresh quote now"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1f2638] hover:bg-[#2a344c] disabled:opacity-60 text-[10px] font-bold text-slate-200 transition-colors"
+                    >
+                      <RefreshCw className={`w-2.5 h-2.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                )}
+                {lastUpdated && (
+                  <div className="text-[10px] font-mono text-slate-500">Updated {lastUpdated} IST</div>
+                )}
               </div>
             </div>
 
