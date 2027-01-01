@@ -15,6 +15,9 @@ import {
   Lock,
   Loader2,
   RefreshCw,
+  Star,
+  Trash2,
+  Clock,
 } from "lucide-react";
 
 export const Route = createFileRoute("/equity")({
@@ -35,6 +38,20 @@ export interface EquityHolding {
 export interface EquityPortfolioState {
   availableCash: number;
   holdings: EquityHolding[];
+}
+
+export interface WatchlistItem {
+  id: string;
+  symbol: string;
+  name: string;
+  token: string;
+  exchange: "NSE" | "BSE";
+  addedAt: string;
+  addedAtLabel: string;
+  addedPrice: number;
+  currentPrice: number;
+  prevClose: number;
+  dayChangePct: number;
 }
 
 interface CatalogStock {
@@ -62,6 +79,23 @@ interface CatalogResponse {
   stocks?: CatalogStock[];
 }
 
+interface ApiQuote {
+  token?: string;
+  exchange?: string;
+  symbol?: string;
+  ltp?: number;
+  change?: number;
+  changePercent?: number;
+  close?: number;
+}
+
+interface BatchMarketFeedResponse {
+  status?: string;
+  message?: string;
+  timestamp?: string;
+  quotes?: ApiQuote[];
+}
+
 const EMPTY_STOCK: StockItem = {
   id: "",
   symbol: "",
@@ -74,8 +108,11 @@ const EMPTY_STOCK: StockItem = {
 };
 
 const STORAGE_KEY = "capitalguard_equity_store_v2";
+const WATCHLIST_STORAGE_KEY = "capitalguard_equity_watchlist_v1";
 const SEARCH_LIMIT = 50;
 const POLL_INTERVAL_MS = 4_000;
+const MAX_WATCHLIST_ITEMS = 40;
+const MAX_BATCH_TOKENS = 50;
 
 const DEFAULT_PORTFOLIO: EquityPortfolioState = {
   availableCash: 2500000,
@@ -142,6 +179,22 @@ function formatIstClock(date: Date = new Date()): string {
   }
 }
 
+function formatIstDateTime(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
 function loadPortfolio(): EquityPortfolioState {
   if (typeof window === "undefined") {
     return { availableCash: 2500000, holdings: [] };
@@ -169,6 +222,80 @@ function savePortfolio(state: EquityPortfolioState): void {
   }
 }
 
+function loadWatchlist(): WatchlistItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(WATCHLIST_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+
+    const valid: WatchlistItem[] = [];
+    const seen = new Set<string>();
+
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const obj = entry as Record<string, unknown>;
+      const exchange = obj["exchange"];
+      const token = typeof obj["token"] === "string" ? obj["token"].trim() : "";
+      const symbol = typeof obj["symbol"] === "string" ? obj["symbol"].trim() : "";
+      const name = typeof obj["name"] === "string" ? obj["name"].trim() : symbol;
+      const addedAt = typeof obj["addedAt"] === "string" ? obj["addedAt"] : "";
+      const addedAtLabel =
+        typeof obj["addedAtLabel"] === "string" && obj["addedAtLabel"].trim()
+          ? obj["addedAtLabel"]
+          : addedAt
+            ? formatIstDateTime(new Date(addedAt))
+            : "—";
+      const addedPrice = Number(obj["addedPrice"]);
+      const currentPrice = Number(obj["currentPrice"]);
+      const prevClose = Number(obj["prevClose"] ?? 0);
+      const dayChangePct = Number(obj["dayChangePct"] ?? 0);
+
+      if (
+        (exchange !== "NSE" && exchange !== "BSE") ||
+        !/^\d+$/.test(token) ||
+        !symbol ||
+        !Number.isFinite(addedPrice) ||
+        addedPrice <= 0
+      ) {
+        continue;
+      }
+
+      const id = `${exchange}_${token}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+
+      valid.push({
+        id,
+        symbol,
+        name: name || symbol,
+        token,
+        exchange,
+        addedAt,
+        addedAtLabel,
+        addedPrice,
+        currentPrice: Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : addedPrice,
+        prevClose: Number.isFinite(prevClose) && prevClose > 0 ? prevClose : 0,
+        dayChangePct: Number.isFinite(dayChangePct) ? dayChangePct : 0,
+      });
+    }
+
+    return valid.slice(0, MAX_WATCHLIST_ITEMS);
+  } catch {
+    return [];
+  }
+}
+
+function saveWatchlist(items: WatchlistItem[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(items));
+  } catch (error) {
+    console.error("Failed to save watchlist:", error);
+  }
+}
+
 export function EquityInvestmentsComponent() {
   const navigate = useNavigate();
 
@@ -176,6 +303,7 @@ export function EquityInvestmentsComponent() {
     availableCash: 2500000,
     holdings: [],
   });
+  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
   const [catalogStatus, setCatalogStatus] = useState<"loading" | "ready" | "error">("loading");
   const [catalogError, setCatalogError] = useState<string>("");
   const [catalogCounts, setCatalogCounts] = useState<{ total: number; nse: number; bse: number } | null>(null);
@@ -204,6 +332,7 @@ export function EquityInvestmentsComponent() {
   const [notification, setNotification] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const notificationTimerRef = useRef<number | undefined>(undefined);
   const manualRefreshRef = useRef<(() => void) | null>(null);
+  const prevActiveStockIdRef = useRef<string>("");
 
   const showNotification = useCallback((type: "success" | "error", text: string) => {
     setNotification({ type, text });
@@ -226,6 +355,7 @@ export function EquityInvestmentsComponent() {
 
   useEffect(() => {
     setPortfolio(loadPortfolio());
+    setWatchlist(loadWatchlist());
   }, []);
 
   useEffect(() => {
@@ -333,20 +463,65 @@ export function EquityInvestmentsComponent() {
   const activeToken = selectedStock.token;
   const activeSymbol = selectedStock.symbol;
 
+  const watchlistIdsKey = useMemo(
+    () => watchlist.map((item) => item.id).sort().join(","),
+    [watchlist],
+  );
+
+  // One deduplicated batch key for active stock + all watchlist items (max 50 tokens per SmartAPI call).
+  const batchQueryKey = useMemo(() => {
+    const nse = new Set<string>();
+    const bse = new Set<string>();
+    const addEntry = (id: string) => {
+      if (!id || nse.size + bse.size >= MAX_BATCH_TOKENS) return;
+      const sep = id.indexOf("_");
+      if (sep <= 0) return;
+      const exch = id.slice(0, sep);
+      const tok = id.slice(sep + 1);
+      if (!/^\d+$/.test(tok)) return;
+      if (exch === "NSE") nse.add(tok);
+      else if (exch === "BSE") bse.add(tok);
+    };
+
+    if (activeStockId && activeToken) {
+      addEntry(`${activeExchange}_${activeToken}`);
+    }
+    if (watchlistIdsKey) {
+      for (const id of watchlistIdsKey.split(",")) {
+        addEntry(id);
+      }
+    }
+
+    const nseCsv = Array.from(nse).sort().join(",");
+    const bseCsv = Array.from(bse).sort().join(",");
+    if (!nseCsv && !bseCsv) return "";
+    return `${nseCsv}|${bseCsv}`;
+  }, [activeStockId, activeExchange, activeToken, watchlistIdsKey]);
+
   useEffect(() => {
-    if (!activeStockId || !activeToken) {
+    const stockChanged = prevActiveStockIdRef.current !== activeStockId;
+    prevActiveStockIdRef.current = activeStockId;
+
+    if (activeStockId && stockChanged) {
+      setQuoteStatus("loading");
+      setQuoteMessage("");
+      setLastUpdated("");
+    }
+
+    if (!batchQueryKey) {
       manualRefreshRef.current = null;
       return;
     }
+
+    const sepIdx = batchQueryKey.indexOf("|");
+    const nseCsv = sepIdx >= 0 ? batchQueryKey.slice(0, sepIdx) : "";
+    const bseCsv = sepIdx >= 0 ? batchQueryKey.slice(sepIdx + 1) : "";
 
     let disposed = false;
     let inFlight = false;
     let timeoutId: number | undefined;
     let activeController: AbortController | undefined;
 
-    setQuoteStatus("loading");
-    setQuoteMessage("");
-    setLastUpdated("");
     setPollingMode(document.hidden ? "hidden" : isMarketPollingWindow() ? "active" : "closed");
 
     const clearTimer = () => {
@@ -384,68 +559,137 @@ export function EquityInvestmentsComponent() {
       let stopPolling = false;
 
       try {
-        const params = new URLSearchParams({ exchange: activeExchange, token: activeToken });
+        const params = new URLSearchParams();
+        if (nseCsv) params.set("nse", nseCsv);
+        if (bseCsv) params.set("bse", bseCsv);
+
         const response = await fetch(`/api/public/market-feed?${params.toString()}`, {
           signal: controller.signal,
         });
-        if (!response.ok) throw new Error("Quote request failed.");
-
-        const data = (await response.json()) as {
-          status?: string;
-          message?: string;
-          quote?: { ltp?: number; changePercent?: number; close?: number } | null;
-        };
-
+        const data = (await response.json().catch(() => ({}))) as BatchMarketFeedResponse;
         if (disposed || controller.signal.aborted) return;
 
-        const rawLtp = Number(data.quote?.ltp);
-        if (!data.quote || !Number.isFinite(rawLtp) || rawLtp <= 0) {
-          setQuoteStatus("unavailable");
-          if (data.status === "FALLBACK_OFFLINE") {
+        if (!response.ok) {
+          throw new Error(data.message || `Quote request failed (${response.status}).`);
+        }
+
+        if (data.status === "FALLBACK_OFFLINE") {
+          if (activeStockId) {
+            setQuoteStatus("unavailable");
             setQuoteMessage("Angel One SmartAPI keys are not set in Vercel yet.");
-            setPollingMode("offline");
-            stopPolling = true;
-          } else {
-            setQuoteMessage(data.message || "Live quote unavailable right now.");
           }
+          setPollingMode("offline");
+          stopPolling = true;
           return;
         }
 
-        const livePrice = rawLtp;
-        const rawChangePct = Number(data.quote.changePercent ?? 0);
-        const dayChangePct = Number.isFinite(rawChangePct) ? rawChangePct : 0;
-        const rawClose = Number(data.quote.close);
-        const prevClose = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : 0;
+        const quotes = Array.isArray(data.quotes) ? data.quotes : [];
+        const quoteMap = new Map<string, ApiQuote>();
+        const holdingLookup = new Map<string, number>();
 
-        setSelectedStock((stock) =>
-          stock.id === activeStockId ? { ...stock, price: livePrice, prevClose, dayChangePct } : stock,
-        );
+        for (const q of quotes) {
+          const exch = String(q.exchange ?? "").toUpperCase();
+          const tok = String(q.token ?? "");
+          const ltp = Number(q.ltp);
+          if ((exch !== "NSE" && exch !== "BSE") || !tok || !Number.isFinite(ltp) || ltp <= 0) {
+            continue;
+          }
+          quoteMap.set(`${exch}_${tok}`, q);
 
-        setPortfolio((current) => {
-          const hasHolding = current.holdings.some(
-            (holding) => holding.symbol === activeSymbol && holding.exchange === activeExchange,
-          );
-          if (!hasHolding) return current;
+          const rawSym = String(q.symbol ?? "")
+            .trim()
+            .toUpperCase()
+            .replace(/-(EQ|BE|BZ|SM|ST)$/i, "");
+          if (rawSym) {
+            holdingLookup.set(`${exch}_${rawSym}`, ltp);
+          }
+        }
 
-          const updatedState: EquityPortfolioState = {
-            ...current,
-            holdings: current.holdings.map((holding) =>
-              holding.symbol === activeSymbol && holding.exchange === activeExchange
-                ? { ...holding, currentPrice: livePrice }
-                : holding,
-            ),
-          };
-          savePortfolio(updatedState);
-          return updatedState;
-        });
+        if (activeStockId) {
+          const activeQuote = quoteMap.get(`${activeExchange}_${activeToken}`);
+          if (activeQuote) {
+            const livePrice = Number(activeQuote.ltp);
+            const rawChangePct = Number(activeQuote.changePercent ?? 0);
+            const dayChangePct = Number.isFinite(rawChangePct) ? rawChangePct : 0;
+            const rawClose = Number(activeQuote.close);
+            const prevClose = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : 0;
 
-        setQuoteStatus("live");
-        setQuoteMessage("");
-        setLastUpdated(formatIstClock());
+            setSelectedStock((stock) =>
+              stock.id === activeStockId ? { ...stock, price: livePrice, prevClose, dayChangePct } : stock,
+            );
+            setQuoteStatus("live");
+            setQuoteMessage("");
+          } else {
+            setQuoteStatus("unavailable");
+            setQuoteMessage(data.message || "Live quote unavailable right now.");
+          }
+        }
+
+        if (quoteMap.size > 0) {
+          setWatchlist((current) => {
+            if (current.length === 0) return current;
+            let changed = false;
+            const updated = current.map((item) => {
+              const q = quoteMap.get(item.id);
+              if (!q) return item;
+              const livePrice = Number(q.ltp);
+              const rawPct = Number(q.changePercent ?? 0);
+              const dayChangePct = Number.isFinite(rawPct) ? rawPct : item.dayChangePct;
+              const rawClose = Number(q.close);
+              const prevClose = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : item.prevClose;
+
+              if (
+                item.currentPrice === livePrice &&
+                item.dayChangePct === dayChangePct &&
+                item.prevClose === prevClose
+              ) {
+                return item;
+              }
+              changed = true;
+              return { ...item, currentPrice: livePrice, dayChangePct, prevClose };
+            });
+
+            if (!changed) return current;
+            saveWatchlist(updated);
+            return updated;
+          });
+
+          setPortfolio((current) => {
+            if (current.holdings.length === 0) return current;
+            let changed = false;
+            const updatedHoldings = current.holdings.map((holding) => {
+              const key = `${holding.exchange}_${holding.symbol.toUpperCase()}`;
+              const matchedPrice =
+                holding.symbol === activeSymbol && holding.exchange === activeExchange
+                  ? Number(quoteMap.get(`${activeExchange}_${activeToken}`)?.ltp ?? NaN)
+                  : holdingLookup.get(key) ?? NaN;
+
+              if (!Number.isFinite(matchedPrice) || matchedPrice <= 0 || holding.currentPrice === matchedPrice) {
+                return holding;
+              }
+              changed = true;
+              return { ...holding, currentPrice: matchedPrice };
+            });
+
+            if (!changed) return current;
+            const updatedState: EquityPortfolioState = {
+              ...current,
+              holdings: updatedHoldings,
+            };
+            savePortfolio(updatedState);
+            return updatedState;
+          });
+
+          setLastUpdated(formatIstClock());
+        }
       } catch (error) {
         if (!disposed && !controller.signal.aborted && !(error instanceof Error && error.name === "AbortError")) {
-          setQuoteStatus("unavailable");
-          setQuoteMessage("Unable to reach the market quote server.");
+          if (activeStockId) {
+            setQuoteStatus("unavailable");
+            setQuoteMessage(
+              error instanceof Error ? error.message : "Unable to reach the market quote server.",
+            );
+          }
         }
       } finally {
         if (activeController === controller) {
@@ -489,7 +733,7 @@ export function EquityInvestmentsComponent() {
       activeController?.abort();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [activeStockId, activeExchange, activeToken, activeSymbol]);
+  }, [batchQueryKey, activeStockId, activeExchange, activeToken, activeSymbol]);
 
   const totalInvested = useMemo(
     () => portfolio.holdings.reduce((acc, h) => acc + h.totalInvested, 0),
@@ -500,6 +744,19 @@ export function EquityInvestmentsComponent() {
     () => portfolio.holdings.reduce((acc, h) => acc + h.qty * h.currentPrice, 0),
     [portfolio.holdings],
   );
+
+  const watchlistStats = useMemo(() => {
+    let up = 0;
+    let down = 0;
+    let flat = 0;
+    for (const item of watchlist) {
+      const diff = item.currentPrice - item.addedPrice;
+      if (diff > 0.004) up += 1;
+      else if (diff < -0.004) down += 1;
+      else flat += 1;
+    }
+    return { up, down, flat };
+  }, [watchlist]);
 
   const totalUnrealizedPnL = currentMarketValue - totalInvested;
   const totalPnLPct = totalInvested > 0 ? (totalUnrealizedPnL / totalInvested) * 100 : 0;
@@ -521,6 +778,9 @@ export function EquityInvestmentsComponent() {
   const existingHolding = portfolio.holdings.find(
     (h) => h.symbol === selectedStock.symbol && h.exchange === selectedStock.exchange,
   );
+  const isSelectedWatchlisted = Boolean(
+    selectedStock.id && watchlist.some((item) => item.id === selectedStock.id),
+  );
 
   const canBuy = Boolean(selectedStock.id) && hasLivePrice && !isQtyInvalid && portfolio.availableCash >= totalOrderAmount;
   const canSell = Boolean(selectedStock.id) && hasLivePrice && !isQtyInvalid && Boolean(existingHolding && existingHolding.qty >= validQty);
@@ -531,6 +791,76 @@ export function EquityInvestmentsComponent() {
     setQuoteMessage("");
     setLastUpdated("");
     setSearchQuery("");
+  };
+
+  const handleToggleWatchlist = () => {
+    if (!selectedStock.id) return;
+
+    if (isSelectedWatchlisted) {
+      const updated = watchlist.filter((item) => item.id !== selectedStock.id);
+      setWatchlist(updated);
+      saveWatchlist(updated);
+      showNotification("success", `Removed ${selectedStock.symbol} (${selectedStock.exchange}) from watchlist.`);
+      return;
+    }
+
+    if (!hasLivePrice) {
+      showNotification("error", "Wait for a live or closing price before adding this stock to your watchlist.");
+      return;
+    }
+
+    if (watchlist.length >= MAX_WATCHLIST_ITEMS) {
+      showNotification(
+        "error",
+        `Watchlist limit reached (${MAX_WATCHLIST_ITEMS} stocks). Remove a stock before adding another.`,
+      );
+      return;
+    }
+
+    const now = new Date();
+    const newItem: WatchlistItem = {
+      id: selectedStock.id,
+      symbol: selectedStock.symbol,
+      name: selectedStock.name,
+      token: selectedStock.token,
+      exchange: selectedStock.exchange,
+      addedAt: now.toISOString(),
+      addedAtLabel: formatIstDateTime(now),
+      addedPrice: selectedStock.price,
+      currentPrice: selectedStock.price,
+      prevClose: selectedStock.prevClose,
+      dayChangePct: selectedStock.dayChangePct,
+    };
+    const updated = [newItem, ...watchlist];
+    setWatchlist(updated);
+    saveWatchlist(updated);
+    showNotification(
+      "success",
+      `Added ${selectedStock.symbol} (${selectedStock.exchange}) to watchlist @ ₹${selectedStock.price.toFixed(2)}.`,
+    );
+  };
+
+  const handleRemoveWatchlistItem = (item: WatchlistItem) => {
+    const updated = watchlist.filter((entry) => entry.id !== item.id);
+    setWatchlist(updated);
+    saveWatchlist(updated);
+    showNotification("success", `Removed ${item.symbol} (${item.exchange}) from watchlist.`);
+  };
+
+  const handleTradeWatchlistItem = (item: WatchlistItem) => {
+    setSelectedStock({
+      id: item.id,
+      symbol: item.symbol,
+      name: item.name,
+      token: item.token,
+      exchange: item.exchange,
+      price: item.currentPrice,
+      prevClose: item.prevClose,
+      dayChangePct: item.dayChangePct,
+    });
+    setQuoteStatus(item.currentPrice > 0 ? "live" : "loading");
+    setQuoteMessage("");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleTradeHolding = async (holding: EquityHolding) => {
@@ -837,14 +1167,29 @@ export function EquityInvestmentsComponent() {
         <div className="lg:col-span-7 bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-6 flex flex-col justify-between">
           <div>
             <div className="flex flex-wrap justify-between items-start gap-3 border-b border-[#22283a] pb-4">
-              <div>
-                <div className="flex items-center gap-2">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className={`px-2 py-0.5 rounded text-[10px] font-black font-mono ${selectedStock.exchange === "NSE" ? "bg-blue-500/20 text-blue-400" : "bg-purple-500/20 text-purple-400"}`}>
                     {selectedStock.exchange}
                   </span>
                   <span className="text-xs font-bold text-slate-400 font-mono">
                     Token: {selectedStock.token || "—"}
                   </span>
+                  {selectedStock.id && (
+                    <button
+                      type="button"
+                      disabled={!isSelectedWatchlisted && !hasLivePrice}
+                      onClick={handleToggleWatchlist}
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10px] font-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                        isSelectedWatchlisted
+                          ? "bg-amber-500/20 border-amber-500/50 text-amber-300 hover:bg-amber-500/30"
+                          : "bg-[#1f2638] border-[#2c364d] text-slate-200 hover:border-amber-500/50 hover:text-amber-300"
+                      }`}
+                    >
+                      <Star className={`w-3 h-3 ${isSelectedWatchlisted ? "fill-amber-400 text-amber-400" : ""}`} />
+                      <span>{isSelectedWatchlisted ? "Watchlisted" : "Add to Watchlist"}</span>
+                    </button>
+                  )}
                 </div>
                 <h2 className="text-2xl font-black text-white mt-1">
                   {selectedStock.name || (catalogStatus === "loading" ? "Loading stock catalog..." : "Select a stock")}
@@ -879,7 +1224,7 @@ export function EquityInvestmentsComponent() {
                       type="button"
                       onClick={() => manualRefreshRef.current?.()}
                       disabled={isRefreshing}
-                      title="Refresh quote now"
+                      title="Refresh selected stock and watchlist quotes"
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1f2638] hover:bg-[#2a344c] disabled:opacity-60 text-[10px] font-bold text-slate-200 transition-colors"
                     >
                       <RefreshCw className={`w-2.5 h-2.5 ${isRefreshing ? "animate-spin" : ""}`} />
@@ -1052,6 +1397,126 @@ export function EquityInvestmentsComponent() {
         </div>
       </div>
 
+      {/* WATCHLIST SECTION */}
+      <div className="bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-4 shadow-xl">
+        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-[#22283a] pb-3">
+          <div>
+            <h3 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
+              <Star className="w-4 h-4 text-amber-400 fill-amber-400/20" />
+              <span>Watchlist ({watchlist.length}/{MAX_WATCHLIST_ITEMS})</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Tracks added date, locked baseline price, and live move in the same single batch poll as the selected stock.
+            </p>
+          </div>
+          {watchlist.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold">
+              <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/25">
+                {watchlistStats.up} Up
+              </span>
+              <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/25">
+                {watchlistStats.down} Down
+              </span>
+              {watchlistStats.flat > 0 && (
+                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                  {watchlistStats.flat} Flat
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {watchlist.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500">
+            No stocks in your watchlist yet. Select any NSE or BSE stock above, wait for its price to load, then click{" "}
+            <strong className="text-slate-300">Add to Watchlist</strong>.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="text-slate-400 border-b border-[#1f2638]">
+                  <th className="pb-2">Stock</th>
+                  <th className="pb-2">Added On (IST)</th>
+                  <th className="pb-2">Added Price</th>
+                  <th className="pb-2">Current Price</th>
+                  <th className="pb-2">Since Added</th>
+                  <th className="pb-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1f2638]">
+                {watchlist.map((item) => {
+                  const diff = item.currentPrice - item.addedPrice;
+                  const diffPct = item.addedPrice > 0 ? (diff / item.addedPrice) * 100 : 0;
+                  const isUp = diff > 0.004;
+                  const isDown = diff < -0.004;
+                  const moveClass = isUp ? "text-emerald-400" : isDown ? "text-rose-400" : "text-slate-300";
+                  const sign = isUp ? "+" : isDown ? "-" : "";
+
+                  return (
+                    <tr key={item.id} className="text-white font-mono">
+                      <td className="py-3 font-bold">
+                        <div className="flex items-center gap-2">
+                          <span>{item.symbol}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-black ${item.exchange === "NSE" ? "bg-blue-500/20 text-blue-400" : "bg-purple-500/20 text-purple-400"}`}>
+                            {item.exchange}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-normal font-sans">{item.name}</div>
+                      </td>
+                      <td className="py-3 text-[11px] text-slate-300 whitespace-nowrap font-sans">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                          <span>{item.addedAtLabel}</span>
+                        </span>
+                      </td>
+                      <td className="py-3 text-slate-300">₹{item.addedPrice.toFixed(2)}</td>
+                      <td className="py-3">
+                        <div className="text-white font-bold">₹{item.currentPrice.toFixed(2)}</div>
+                        <div className={`text-[10px] font-bold ${item.dayChangePct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                          {item.dayChangePct >= 0 ? "+" : ""}
+                          {item.dayChangePct.toFixed(2)}% today
+                        </div>
+                      </td>
+                      <td className={`py-3 font-black whitespace-nowrap ${moveClass}`}>
+                        <div>
+                          {sign}₹{Math.abs(diff).toFixed(2)}
+                        </div>
+                        <div className="text-[10px] font-bold">
+                          ({sign}
+                          {Math.abs(diffPct).toFixed(2)}%)
+                        </div>
+                      </td>
+                      <td className="py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleTradeWatchlistItem(item)}
+                            className="px-2.5 py-1 rounded-lg bg-[#252f42] hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-bold transition-colors font-sans"
+                          >
+                            Trade
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveWatchlistItem(item)}
+                            title={`Remove ${item.symbol} from watchlist`}
+                            aria-label={`Remove ${item.symbol} from watchlist`}
+                            className="p-1.5 rounded-lg bg-[#252f42] hover:bg-rose-600 text-slate-300 hover:text-white transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* PORTFOLIO HOLDINGS */}
       <div className="bg-[#151a23] border border-[#22283a] rounded-2xl p-5 space-y-4 shadow-xl">
         <div className="flex flex-wrap justify-between items-center gap-2 border-b border-[#22283a] pb-3">
           <div>
@@ -1095,7 +1560,7 @@ export function EquityInvestmentsComponent() {
                     <tr key={h.id} className="text-white font-mono">
                       <td className="py-3 font-bold">
                         <div>{h.symbol}</div>
-                        <div className="text-[10px] text-slate-400 font-normal">{h.name}</div>
+                        <div className="text-[10px] text-slate-400 font-normal font-sans">{h.name}</div>
                       </td>
                       <td className="py-3">
                         <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300 font-bold">
@@ -1116,7 +1581,7 @@ export function EquityInvestmentsComponent() {
                           type="button"
                           disabled={tradingRowId === h.id}
                           onClick={() => void handleTradeHolding(h)}
-                          className="px-2.5 py-1 rounded-lg bg-[#252f42] hover:bg-emerald-600 disabled:opacity-60 text-slate-200 hover:text-white text-[11px] font-bold transition-colors"
+                          className="px-2.5 py-1 rounded-lg bg-[#252f42] hover:bg-emerald-600 disabled:opacity-60 text-slate-200 hover:text-white text-[11px] font-bold transition-colors font-sans"
                         >
                           {tradingRowId === h.id ? "Loading..." : "Trade"}
                         </button>
